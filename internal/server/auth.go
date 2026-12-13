@@ -1,11 +1,14 @@
 package server
 
 import (
+	"context"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
+	"time"
 
-	"log/slog"
 	"tronbyt-server/internal/auth"
 	"tronbyt-server/internal/data"
 	"tronbyt-server/internal/gitutils"
@@ -61,14 +64,139 @@ func (s *Server) getSettingsContentData(user *data.User) TemplateData {
 		}
 	}
 
-	return TemplateData{
-		User:                user,
-		FirmwareVersion:     firmwareVersion,
-		SystemRepoInfo:      systemRepoInfo,
-		UserRepoInfo:        userRepoInfo,
-		GlobalSystemRepoURL: s.Config.SystemAppsRepo,
-		SettingsSection:     "content",
+	screenyURL := s.Config.ScreenyStudioURL
+	screenyFilter := s.Config.ScreenyScaleFilter
+	if screenyFilter == "" {
+		screenyFilter = "bicubic"
 	}
+	var screenyConnected bool
+	var screenyPatchCount int
+	var screenyStatus string
+
+	if screenyURL != "" {
+		if provider := s.GetExternalProvider("screeny"); provider != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			extApps, err := provider.ListApps(ctx)
+			cancel()
+			if err == nil {
+				screenyConnected = true
+				screenyPatchCount = len(extApps)
+				screenyStatus = fmt.Sprintf("Connected (%d patches available)", len(extApps))
+			} else {
+				screenyStatus = fmt.Sprintf("Error connecting: %v", err)
+			}
+		} else {
+			screenyStatus = "Configured but not initialized"
+		}
+	} else {
+		screenyStatus = "Not Configured"
+	}
+
+	awtrixURL := s.Config.AwtrixURL
+	awtrixFilter := s.Config.AwtrixScaleFilter
+	if awtrixFilter == "" {
+		awtrixFilter = "bicubic"
+	}
+	awtrixLayout := s.Config.AwtrixLayout
+	if awtrixLayout == "" {
+		awtrixLayout = "center"
+	}
+	var awtrixConnected bool
+	var awtrixAppCount int
+	var awtrixStatus string
+
+	if awtrixURL != "" {
+		if provider := s.GetExternalProvider("awtrix"); provider != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			extApps, err := provider.ListApps(ctx)
+			cancel()
+			if err == nil {
+				awtrixConnected = true
+				awtrixAppCount = len(extApps)
+				awtrixStatus = fmt.Sprintf("Connected (%d apps available)", len(extApps))
+			} else {
+				awtrixStatus = fmt.Sprintf("Error connecting: %v", err)
+			}
+		} else {
+			awtrixStatus = "Configured but not initialized"
+		}
+	} else {
+		awtrixStatus = "Not Configured"
+	}
+
+	return TemplateData{
+		User:                  user,
+		FirmwareVersion:       firmwareVersion,
+		SystemRepoInfo:        systemRepoInfo,
+		UserRepoInfo:          userRepoInfo,
+		GlobalSystemRepoURL:   s.Config.SystemAppsRepo,
+		SystemAppsAutoRefresh: s.isSystemAppsAutoRefreshEnabled(),
+		ScreenyStudioURL:      screenyURL,
+		ScreenyScaleFilter:    screenyFilter,
+		ScreenyConnected:      screenyConnected,
+		ScreenyPatchCount:     screenyPatchCount,
+		ScreenyStatus:         screenyStatus,
+		AwtrixURL:             awtrixURL,
+		AwtrixScaleFilter:     awtrixFilter,
+		AwtrixLayout:          awtrixLayout,
+		AwtrixConnected:       awtrixConnected,
+		AwtrixAppCount:        awtrixAppCount,
+		AwtrixStatus:          awtrixStatus,
+		SettingsSection:       "content",
+	}
+}
+
+// handleExternalProviderConfig parses, validates, and updates external provider settings from an HTTP POST request.
+func (s *Server) handleExternalProviderConfig(
+	w http.ResponseWriter,
+	r *http.Request,
+	displayName, providerKey, urlParam, filterParam, itemNoun string,
+	updateFn func(url, filter string) error,
+) {
+	user := GetUser(r)
+	if !user.IsAdmin {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+
+	targetURL := strings.TrimSpace(r.FormValue(urlParam))
+	scaleFilter := strings.TrimSpace(r.FormValue(filterParam))
+
+	if err := updateFn(targetURL, scaleFilter); err != nil {
+		slog.Error("Failed to update "+displayName+" settings", "error", err)
+		s.flashAndRedirect(w, r, fmt.Sprintf("Failed to save %s settings.", displayName), "/settings/content", http.StatusSeeOther)
+		return
+	}
+
+	if targetURL != "" {
+		if provider := s.GetExternalProvider(providerKey); provider != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			extApps, err := provider.ListApps(ctx)
+			cancel()
+			if err != nil {
+				slog.Warn("External provider connection test failed", "provider", displayName, "error", err)
+				s.flashAndRedirect(w, r, fmt.Sprintf("Saved %s settings, but connection test failed. Please verify the URL.", displayName), "/settings/content", http.StatusSeeOther)
+				return
+			}
+			s.flashAndRedirect(w, r, fmt.Sprintf("Connected to %s successfully (%d %s discovered).", displayName, len(extApps), itemNoun), "/settings/content", http.StatusSeeOther)
+			return
+		}
+	}
+
+	s.flashAndRedirect(w, r, fmt.Sprintf("%s settings updated.", displayName), "/settings/content", http.StatusSeeOther)
+}
+
+// handleSetScreenyConfig handles POST requests to configure Screeny settings.
+func (s *Server) handleSetScreenyConfig(w http.ResponseWriter, r *http.Request) {
+	s.handleExternalProviderConfig(w, r, "Screeny", "screeny", "screeny_studio_url", "screeny_scale_filter", "patches", s.updateScreenyConfig)
+}
+
+// handleSetAwtrixConfig handles POST requests to configure AWTRIX NG settings.
+func (s *Server) handleSetAwtrixConfig(w http.ResponseWriter, r *http.Request) {
+	layout := strings.TrimSpace(r.FormValue("awtrix_layout"))
+	s.handleExternalProviderConfig(w, r, "Awtrix NG", "awtrix", "awtrix_url", "awtrix_scale_filter", "apps", func(u, f string) error {
+		return s.updateAwtrixConfig(u, f, layout)
+	})
 }
 
 func (s *Server) loginTemplateData(r *http.Request, flashes []string) TemplateData {
@@ -114,11 +242,12 @@ func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
 				}
 				session.Values["username"] = user.Username
 				session.Options.MaxAge = 86400 * 30
+				redirectTo := consumePostLoginRedirect(session)
 				if err := s.saveSession(w, r, session); err != nil {
 					slog.Error("Failed to save session for auto-login", "error", err)
 				}
 				slog.Info("Auto-logged in single user from trusted network", "username", user.Username, "ip", s.getRealIP(r))
-				http.Redirect(w, r, "/", http.StatusSeeOther)
+				http.Redirect(w, r, redirectTo, http.StatusSeeOther)
 				return
 			}
 		}
@@ -190,6 +319,7 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	} else {
 		session.Options.MaxAge = 0
 	}
+	redirectTo := consumePostLoginRedirect(session)
 
 	if err := s.saveSession(w, r, session); err != nil {
 		slog.Error("Failed to save session", "error", err)
@@ -197,7 +327,7 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	http.Redirect(w, r, redirectTo, http.StatusSeeOther)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -333,14 +463,22 @@ func (s *Server) handleRegisterPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The first admin answers the app usage sharing question during setup.
+	if count == 0 && s.isNibletCloudEnabled() {
+		if err := s.saveUsageConsent(r, r.FormValue("usage_sharing") == "true"); err != nil {
+			slog.Error("Failed to save app usage sharing choice", "error", err)
+		}
+	}
+
 	// Auto-login the first created user
 	if count == 0 {
 		session, _ := s.Store.Get(r, "session-name")
 		session.Values["username"] = newUser.Username
+		redirectTo := consumePostLoginRedirect(session)
 		if err := s.saveSession(w, r, session); err != nil {
 			slog.Error("Failed to save session for auto-login", "error", err)
 		}
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+		http.Redirect(w, r, redirectTo, http.StatusSeeOther)
 		return
 	}
 
@@ -354,7 +492,7 @@ func (s *Server) handleEditUserGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSettingsAccountGet(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.loadSettingsUser(r)
 	if !ok {
-		http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
+		s.redirectToLogin(w, r)
 		return
 	}
 
@@ -367,7 +505,7 @@ func (s *Server) handleSettingsAccountGet(w http.ResponseWriter, r *http.Request
 func (s *Server) handleSettingsContentGet(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.loadSettingsUser(r)
 	if !ok {
-		http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
+		s.redirectToLogin(w, r)
 		return
 	}
 
@@ -513,6 +651,8 @@ func (s *Server) SetupAuthRoutes() {
 	s.Router.HandleFunc("GET /settings/account", s.handleSettingsAccountGet)
 	s.Router.HandleFunc("POST /settings/account", s.handleEditUserPost)
 	s.Router.HandleFunc("GET /settings/content", s.handleSettingsContentGet)
+	s.Router.HandleFunc("GET /settings/debug", s.handleSettingsDebugGet)
+	s.Router.HandleFunc("POST /settings/debug/apps/{id}/{iname}/refresh", s.handleSettingsDebugAppRefresh)
 	s.Router.HandleFunc("POST /auth/generate_api_key", s.handleGenerateAPIKey)
 	s.Router.HandleFunc("POST /auth/set_api_key", s.handleSetAPIKey)
 

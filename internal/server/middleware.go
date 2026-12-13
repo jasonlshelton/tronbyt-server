@@ -27,21 +27,20 @@ const (
 	appContextKey    contextKey = "app"
 )
 
-// APIAuthMiddleware authenticates requests using the Authorization header (API Key).
+// APIAuthMiddleware authenticates requests using the Authorization header (API Key) or ?key= query parameter.
 func (s *Server) APIAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader := r.Header.Get("Authorization")
-		if authHeader == "" {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-
-		parts := strings.Split(authHeader, " ")
 		var apiKey string
-		if len(parts) == 2 && strings.ToLower(parts[0]) == "bearer" {
-			apiKey = parts[1]
-		} else {
-			apiKey = authHeader
+		authHeader := r.Header.Get("Authorization")
+		if authHeader != "" {
+			parts := strings.Split(authHeader, " ")
+			if len(parts) == 2 && strings.ToLower(parts[0]) == "bearer" {
+				apiKey = parts[1]
+			} else {
+				apiKey = authHeader
+			}
+		} else if key := r.URL.Query().Get("key"); key != "" {
+			apiKey = key
 		}
 
 		if apiKey == "" {
@@ -106,13 +105,45 @@ func (s *Server) APIAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// customAppsAllowed reports whether user may upload apps or configure a custom
+// apps repo. BLOCK_CUSTOM_APPS restricts this to admins, who can already
+// change the system apps repo.
+func (s *Server) customAppsAllowed(user *data.User) bool {
+	return !s.Config.BlockCustomApps || (user != nil && user.IsAdmin)
+}
+
+// RequireCustomAppsAllowed rejects requests from users who may not use custom
+// apps (see customAppsAllowed). It must run after RequireLogin.
+func (s *Server) RequireCustomAppsAllowed(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.customAppsAllowed(GetUser(r)) {
+			http.Error(w, "Custom apps are disabled on this server", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
 // RequireLogin authenticates Web UI requests via session cookie.
+// redirectToLogin sends a signed-out visitor to the login page. For a GET, it first remembers the page that was asked
+// for, so they come back to it once signed in and links into the server (bookmarks, shared app links) survive the login.
+func (s *Server) redirectToLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		session, _ := s.Store.Get(r, "session-name")
+		session.Values[postLoginRedirectSessionKey] = safeLocalRedirect(r.URL.RequestURI())
+		if err := s.saveSession(w, r, session); err != nil {
+			slog.Error("Failed to save post-login redirect", "error", err)
+		}
+	}
+	http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
+}
+
 func (s *Server) RequireLogin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		session, _ := s.Store.Get(r, "session-name")
 		username, ok := session.Values["username"].(string)
 		if !ok {
-			http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
+			s.redirectToLogin(w, r)
 			return
 		}
 

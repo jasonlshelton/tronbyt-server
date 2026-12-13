@@ -499,7 +499,7 @@ func (s *Server) handleOIDCCreateUser(w http.ResponseWriter, r *http.Request, us
 	if !isValidUsername(username) {
 		slog.Warn("OIDC login: refusing to auto-create user with invalid username", "username", username, "subject", claims["sub"])
 		s.renderTemplate(w, r, "login", TemplateData{
-			Flashes: []string{localizer.MustLocalize(&i18n.LocalizeConfig{MessageID: "OIDCErrorNoAccount"})},
+			Flashes: []string{localizer.MustLocalize(&i18n.LocalizeConfig{MessageID: "Invalid username."})},
 		})
 		return
 	}
@@ -579,13 +579,14 @@ func (s *Server) handleOIDCSuccess(w http.ResponseWriter, r *http.Request, user 
 	session, _ := s.Store.Get(r, "session-name")
 	session.Values["username"] = user.Username
 	session.Options.MaxAge = 86400 * 30
+	redirectTo := consumePostLoginRedirect(session)
 	if err := s.saveSession(w, r, session); err != nil {
 		slog.Error("Failed to save session", "error", err)
 		http.Error(w, "Internal error", http.StatusInternalServerError)
 		return
 	}
 
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	http.Redirect(w, r, redirectTo, http.StatusSeeOther)
 }
 
 // checkAndUpdateAdminStatus checks OIDC groups and updates user admin status.

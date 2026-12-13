@@ -46,7 +46,7 @@ func newTestServerAPI(t *testing.T) *Server {
 		}
 	})
 
-	if err := db.AutoMigrate(&data.User{}, &data.Device{}, &data.App{}, &data.WebAuthnCredential{}, &data.Setting{}); err != nil {
+	if err := db.AutoMigrate(&data.User{}, &data.Device{}, &data.App{}, &data.WebAuthnCredential{}, &data.Setting{}, &data.OAuthClient{}, &data.OAuthToken{}); err != nil {
 		t.Fatalf("Failed to migrate DB: %v", err)
 	}
 
@@ -55,6 +55,9 @@ func newTestServerAPI(t *testing.T) *Server {
 	// Pre-seed settings to avoid "record not found" logs during NewServer
 	if err := gorm.G[data.Setting](db).Create(ctx, &data.Setting{Key: "secret_key", Value: "testsecret"}); err != nil {
 		t.Fatalf("Failed to seed secret_key: %v", err)
+	}
+	if err := gorm.G[data.Setting](db).Create(ctx, &data.Setting{Key: secretKeyVersionSettingKey, Value: secretKeyVersion}); err != nil {
+		t.Fatalf("Failed to seed secret_key_version: %v", err)
 	}
 	if err := gorm.G[data.Setting](db).Create(ctx, &data.Setting{Key: "system_apps_repo", Value: ""}); err != nil {
 		t.Fatalf("Failed to seed system_apps_repo: %v", err)
@@ -67,6 +70,12 @@ func newTestServerAPI(t *testing.T) *Server {
 	}
 
 	s := NewServer(db, cfg)
+	// Let the startup thumbnail preheat finish before tests register mock
+	// providers; otherwise it can pick one up and wipe the test's renders.
+	s.backgroundRenders.Wait()
+	t.Cleanup(func() {
+		s.backgroundRenders.Wait()
+	})
 
 	// Setup common test user and device
 	adminUser := data.User{
@@ -166,6 +175,40 @@ func TestHandleListDevices(t *testing.T) {
 	}
 }
 
+func TestHandleListDevicesDeviceKeyScoped(t *testing.T) {
+	s := newTestServerAPI(t)
+
+	other := data.Device{
+		ID:       "otherdevice",
+		Username: "testuser",
+		Name:     "Other Device",
+		Type:     data.DeviceTidbytGen1,
+		APIKey:   "other_device_api_key",
+	}
+	require.NoError(t, gorm.G[data.Device](s.DB).Create(context.Background(), &other))
+
+	// A user key sees all of the user's devices.
+	req := newAPIRequest("GET", "/v0/devices", "test_api_key", nil)
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	var payload ListDevicesPayload
+	require.NoError(t, json.NewDecoder(rr.Body).Decode(&payload))
+	assert.Len(t, payload.Devices, 2)
+
+	// A device key sees only its own device.
+	req = newAPIRequest("GET", "/v0/devices", "device_api_key", nil)
+	rr = httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	payload = ListDevicesPayload{}
+	require.NoError(t, json.NewDecoder(rr.Body).Decode(&payload))
+	require.Len(t, payload.Devices, 1)
+	assert.Equal(t, "testdevice", payload.Devices[0].ID)
+}
+
 func TestHandleGetDevice(t *testing.T) {
 	s := newTestServerAPI(t)
 	apiKey := "test_api_key"
@@ -184,6 +227,7 @@ func TestHandleGetDevice(t *testing.T) {
 	device.Info.APMode = new(true)
 	device.Info.PreferIPv6 = new(true)
 	device.Info.SwapColors = new(true)
+	device.Info.Clock8MHz = new(true)
 	device.Info.ColorOrder = new("bgr")
 	device.Info.TouchBeep = new(true)
 	device.Info.ImageURL = new("http://example.com/image.png")
@@ -231,6 +275,8 @@ func TestHandleGetDevice(t *testing.T) {
 	if payload.Info.SwapColors == nil || !*payload.Info.SwapColors {
 		t.Errorf("Expected SwapColors to be true, got %v", payload.Info.SwapColors)
 	}
+	require.NotNil(t, payload.Info.Clock8MHz, "Expected Clock8MHz to be set")
+	assert.True(t, *payload.Info.Clock8MHz)
 	require.NotNil(t, payload.Info.ColorOrder, "Expected ColorOrder to be set")
 	assert.Equal(t, "bgr", *payload.Info.ColorOrder)
 	require.NotNil(t, payload.Info.TouchBeep, "Expected TouchBeep to be set")
@@ -285,6 +331,30 @@ func TestHandlePushImage(t *testing.T) {
 	expectedPath := filepath.Join(s.DataDir, "webp", deviceID, "pushed", installID+".webp")
 	if _, err := os.Stat(expectedPath); os.IsNotExist(err) {
 		t.Errorf("Expected pushed image to exist at %s, but it didn't", expectedPath)
+	}
+}
+
+func TestHandlePushRejectsInvalidInstallationID(t *testing.T) {
+	s := newTestServerAPI(t)
+	apiKey, deviceID := "device_api_key", "testdevice"
+	dummyWebp := "UklGRkXlAAAgAAAAAQABAAHAIwAA//VucG/v/4/f//x8oAA="
+
+	for _, installID := range []string{"a/b", `a\b`, "..", "__1", "_/1"} {
+		t.Run(installID, func(t *testing.T) {
+			body, _ := json.Marshal(PushData{InstallationID: installID, Image: dummyWebp})
+			rr := httptest.NewRecorder()
+			s.ServeHTTP(rr, newAPIRequest("POST", fmt.Sprintf("/v0/devices/%s/push", deviceID), apiKey, body))
+			assert.Equal(t, http.StatusBadRequest, rr.Code)
+
+			body, _ = json.Marshal(PushAppData{InstallationID: installID})
+			rr = httptest.NewRecorder()
+			s.ServeHTTP(rr, newAPIRequest("POST", fmt.Sprintf("/v0/devices/%s/push_app", deviceID), apiKey, body))
+			assert.Equal(t, http.StatusBadRequest, rr.Code)
+
+			count, err := gorm.G[data.App](s.DB).Where("device_id = ? AND path = ?", deviceID, "pushed:"+installID).Count(context.Background(), "*")
+			require.NoError(t, err)
+			assert.Zero(t, count, "no pushed app is created")
+		})
 	}
 }
 
@@ -601,6 +671,260 @@ func TestHandlePushAppBackground(t *testing.T) {
 	}
 }
 
+// createColorInstallation adds a regular installation of the color app to the test device.
+func createColorInstallation(t *testing.T, s *Server, iname string) *data.App {
+	t.Helper()
+	appID := setupColorApp(t, s)
+	var appPath string
+	for _, app := range s.ListSystemApps() {
+		if app.ID == appID {
+			appPath = app.Path
+		}
+	}
+	require.NotEmpty(t, appPath)
+
+	app := data.App{
+		DeviceID: "testdevice",
+		Iname:    iname,
+		Name:     appID,
+		Enabled:  true,
+		Path:     &appPath,
+		Config:   map[string]any{"color": "#ff0000"},
+		// Rendered before, as a zero LastRender asks for a new render.
+		LastRender: time.Now().Add(-time.Hour),
+	}
+	require.NoError(t, gorm.G[data.App](s.DB).Create(context.Background(), &app))
+	return &app
+}
+
+// TestHandlePushAppRegularInstallation verifies that pushing a regular installation
+// by its iname shows it once without creating a "pushed:<id>" copy, so a later push
+// renders it again instead of re-sending a cached image.
+func TestHandlePushAppRegularInstallation(t *testing.T) {
+	s := newTestServerAPI(t)
+	ctx := context.Background()
+	apiKey := "device_api_key"
+	deviceID := "testdevice"
+	const iname = "100"
+	createColorInstallation(t, s, iname)
+
+	ch := s.Broadcaster.Subscribe(deviceID)
+	defer s.Broadcaster.Unsubscribe(deviceID, ch)
+
+	for range 2 {
+		body, _ := json.Marshal(PushAppData{InstallationID: iname})
+		req := newAPIRequest("POST", fmt.Sprintf("/v0/devices/%s/push_app", deviceID), apiKey, body)
+		rr := httptest.NewRecorder()
+		s.ServeHTTP(rr, req)
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		assert.Equal(t, "App pushed.", rr.Body.String())
+
+		select {
+		case <-ch:
+		default:
+			t.Fatal("push must notify the device broadcaster")
+		}
+	}
+
+	count, err := gorm.G[data.App](s.DB).Where("device_id = ? AND pushed = ?", deviceID, true).Count(ctx, "*")
+	require.NoError(t, err)
+	assert.Zero(t, count, "pushing a regular installation must not create a pushed installation")
+
+	_, err = os.Stat(filepath.Join(s.DataDir, "webp", deviceID, "pushed", iname+".webp"))
+	assert.True(t, os.IsNotExist(err), "pushing a regular installation must not cache a pushed image")
+}
+
+// TestHandlePushAppRegularInstallationBackground verifies that a background push of a
+// regular installation refreshes the installation's own image without queueing an
+// image that the device would show on its next poll.
+func TestHandlePushAppRegularInstallationBackground(t *testing.T) {
+	s := newTestServerAPI(t)
+	deviceID := "testdevice"
+	app := createColorInstallation(t, s, "100")
+
+	ch := s.Broadcaster.Subscribe(deviceID)
+	defer s.Broadcaster.Unsubscribe(deviceID, ch)
+
+	body, _ := json.Marshal(PushAppData{InstallationID: app.Iname, Background: true})
+	req := newAPIRequest("POST", fmt.Sprintf("/v0/devices/%s/push_app", deviceID), "device_api_key", body)
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	select {
+	case <-ch:
+		t.Error("background push must not notify the device broadcaster")
+	default:
+	}
+	assert.False(t, s.hasEphemeralPushed(deviceID), "background push must not queue an image for the next poll")
+	imgBytes, err := s.readDeviceImage(deviceID, appWebpName(app))
+	require.NoError(t, err, "background push must save the render as the installation's image")
+	assert.NotEmpty(t, imgBytes)
+}
+
+// TestHandlePushAppRegularInstallationRefreshState verifies that a background push ends an
+// HTTP chunk sequence of the replaced render and records a successful render, so rotation
+// shows the refreshed installation instead of skipping it or rendering it again right away.
+func TestHandlePushAppRegularInstallationRefreshState(t *testing.T) {
+	s := newTestServerAPI(t)
+	ctx := context.Background()
+	deviceID := "testdevice"
+	app := createColorInstallation(t, s, "100")
+	overdue := data.App{EmptyLastRender: true, UInterval: 60, LastRender: time.Now().Add(-2 * time.Hour)}
+	_, err := gorm.G[data.App](s.DB).Where("id = ?", app.ID).Select("EmptyLastRender", "UInterval", "LastRender").Updates(ctx, overdue)
+	require.NoError(t, err)
+	s.armChunkPlayback(deviceID, app.Iname, 1)
+
+	body, _ := json.Marshal(PushAppData{InstallationID: app.Iname, Background: true})
+	req := newAPIRequest("POST", fmt.Sprintf("/v0/devices/%s/push_app", deviceID), "device_api_key", body)
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	assert.Empty(t, s.currentChunkPlayback(deviceID).iname, "the replaced render's chunk sequence must end")
+	saved, err := gorm.G[data.App](s.DB).Where("id = ?", app.ID).First(ctx)
+	require.NoError(t, err)
+	assert.False(t, saved.EmptyLastRender, "a successful push must clear the empty last render")
+	assert.WithinDuration(t, time.Now(), saved.LastRender, time.Minute, "a successful push must record its render time")
+	require.NotNil(t, saved.LastSuccessfulRender)
+	assert.WithinDuration(t, time.Now(), *saved.LastSuccessfulRender, time.Minute)
+}
+
+// TestProcessInstallationPushRecordsRenderStart verifies that a push records its render at
+// the time rendering started, which selected its filters, so a night or dim mode change
+// during the render still triggers a new render.
+func TestProcessInstallationPushRecordsRenderStart(t *testing.T) {
+	s := newTestServerAPI(t)
+	ctx := context.Background()
+	app := createColorInstallation(t, s, "100")
+	device, err := gorm.G[data.Device](s.DB).Where("id = ?", "testdevice").First(ctx)
+	require.NoError(t, err)
+	renderedAt := time.Now().Add(-time.Minute)
+
+	push := installationPush{image: dummyChunkWebP1, renderedAt: renderedAt, background: true}
+	require.NoError(t, s.processInstallationPush(ctx, &device, nil, app, push))
+
+	saved, err := gorm.G[data.App](s.DB).Where("id = ?", app.ID).First(ctx)
+	require.NoError(t, err)
+	assert.WithinDuration(t, renderedAt, saved.LastRender, time.Second, "the render must be recorded at its start")
+}
+
+// TestProcessInstallationPushUsesDisplayTime verifies that a push of a regular installation
+// rendered as a single image reaches the device with the installation's display time, not the
+// device's default interval.
+func TestProcessInstallationPushUsesDisplayTime(t *testing.T) {
+	s := newTestServerAPI(t)
+	ctx := context.Background()
+	app := createColorInstallation(t, s, "100")
+	app.DisplayTime = 20
+	device, err := gorm.G[data.Device](s.DB).Where("id = ?", "testdevice").First(ctx)
+	require.NoError(t, err)
+	device.DefaultInterval = 8
+
+	ch := s.Broadcaster.Subscribe(device.ID)
+	defer s.Broadcaster.Unsubscribe(device.ID, ch)
+
+	push := installationPush{image: dummyChunkWebP1, renderedAt: time.Now()}
+	require.NoError(t, s.processInstallationPush(ctx, &device, nil, app, push))
+
+	select {
+	case msg := <-ch:
+		preview, ok := msg.(DevicePreviewMessage)
+		require.True(t, ok, "the push must reach the device as a preview of its installation, got %T", msg)
+		assert.Equal(t, app.Iname, preview.App.Iname)
+		require.Len(t, preview.Chunks, 1)
+		assert.Equal(t, dummyChunkWebP1, preview.Chunks[0].WebPBytes)
+		assert.Equal(t, 20000, preview.Chunks[0].DurationMs)
+	default:
+		t.Fatal("push must notify the device broadcaster")
+	}
+}
+
+// TestProcessInstallationPushKeepsRenderReset verifies that a push doesn't record its render
+// time over a reset LastRender, such as a night or dim mode change makes during the push's
+// render, so the installation is rendered again with the new filters, but still records that
+// it rendered successfully.
+func TestProcessInstallationPushKeepsRenderReset(t *testing.T) {
+	s := newTestServerAPI(t)
+	ctx := context.Background()
+	app := createColorInstallation(t, s, "100")
+	device, err := gorm.G[data.Device](s.DB).Where("id = ?", "testdevice").First(ctx)
+	require.NoError(t, err)
+	_, err = gorm.G[data.App](s.DB).Where("id = ?", app.ID).Select("LastRender", "EmptyLastRender").
+		Updates(ctx, data.App{LastRender: time.Time{}, EmptyLastRender: true})
+	require.NoError(t, err)
+
+	push := installationPush{image: dummyChunkWebP1, renderedAt: time.Now(), background: true}
+	require.NoError(t, s.processInstallationPush(ctx, &device, nil, app, push))
+
+	saved, err := gorm.G[data.App](s.DB).Where("id = ?", app.ID).First(ctx)
+	require.NoError(t, err)
+	assert.True(t, saved.LastRender.IsZero(), "a reset LastRender must be kept")
+	assert.False(t, saved.EmptyLastRender, "the pushed render is not empty")
+	require.NotNil(t, saved.LastSuccessfulRender)
+	assert.WithinDuration(t, push.renderedAt, *saved.LastSuccessfulRender, time.Second)
+}
+
+// TestHandlePushAppRegularInstallationAutoPin verifies that a successful push pins an AutoPin
+// installation, as the scheduled render it postpones would have.
+func TestHandlePushAppRegularInstallationAutoPin(t *testing.T) {
+	s := newTestServerAPI(t)
+	ctx := context.Background()
+	deviceID := "testdevice"
+	app := createColorInstallation(t, s, "100")
+	_, err := gorm.G[data.App](s.DB).Where("id = ?", app.ID).Select("AutoPin").Updates(ctx, data.App{AutoPin: true})
+	require.NoError(t, err)
+
+	body, _ := json.Marshal(PushAppData{InstallationID: app.Iname, Background: true})
+	req := newAPIRequest("POST", fmt.Sprintf("/v0/devices/%s/push_app", deviceID), "device_api_key", body)
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	device, err := gorm.G[data.Device](s.DB).Where("id = ?", deviceID).First(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, device.PinnedApp, "a successful push must pin an AutoPin installation")
+	assert.Equal(t, app.Iname, *device.PinnedApp)
+}
+
+// TestProcessInstallationPushDeletedInstallation verifies that a push doesn't pin an AutoPin
+// installation deleted during its render, which would replace the device's pin.
+func TestProcessInstallationPushDeletedInstallation(t *testing.T) {
+	s := newTestServerAPI(t)
+	ctx := context.Background()
+	app := createColorInstallation(t, s, "100")
+	app.AutoPin = true
+	_, err := gorm.G[data.App](s.DB).Where("id = ?", app.ID).Delete(ctx)
+	require.NoError(t, err)
+	device, err := gorm.G[data.Device](s.DB).Where("id = ?", "testdevice").First(ctx)
+	require.NoError(t, err)
+
+	push := installationPush{image: dummyChunkWebP1, renderedAt: time.Now(), background: true}
+	require.NoError(t, s.processInstallationPush(ctx, &device, nil, app, push))
+
+	saved, err := gorm.G[data.Device](s.DB).Where("id = ?", "testdevice").First(ctx)
+	require.NoError(t, err)
+	assert.Nil(t, saved.PinnedApp, "a deleted installation must not be pinned")
+}
+
+// TestHandlePushAppRegularInstallationEmptyConfig verifies that an explicit empty config is
+// a one-off render, not the installation's saved config, so it isn't saved to the installation.
+func TestHandlePushAppRegularInstallationEmptyConfig(t *testing.T) {
+	s := newTestServerAPI(t)
+	deviceID := "testdevice"
+	app := createColorInstallation(t, s, "100")
+
+	body, _ := json.Marshal(PushAppData{InstallationID: app.Iname, Config: map[string]any{}})
+	req := newAPIRequest("POST", fmt.Sprintf("/v0/devices/%s/push_app", deviceID), "device_api_key", body)
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	assert.True(t, s.hasEphemeralPushed(deviceID), "a one-off render must be shown once")
+	_, err := s.readDeviceImage(deviceID, appWebpName(app))
+	assert.True(t, os.IsNotExist(err), "a one-off render must not be saved as the installation's image")
+}
+
 func TestHandleListInstallations(t *testing.T) {
 	s := newTestServerAPI(t)
 	apiKey := "test_api_key"
@@ -729,6 +1053,7 @@ func TestHandleGetInstallation_ByInstallationID(t *testing.T) {
 	}
 }
 
+// TestHandlePatchDevice verifies the expected behavior under test.
 func TestHandlePatchDevice(t *testing.T) {
 	s := newTestServerAPI(t)
 	apiKey := "test_api_key"
@@ -742,6 +1067,9 @@ func TestHandlePatchDevice(t *testing.T) {
 	originalBrightness := device.Brightness
 
 	// Patch brightness
+	ch := s.Broadcaster.Subscribe(deviceID)
+	defer s.Broadcaster.Unsubscribe(deviceID, ch)
+
 	newBrightness := 50
 	update := DeviceUpdate{Brightness: &newBrightness}
 	body, _ := json.Marshal(update)
@@ -752,6 +1080,13 @@ func TestHandlePatchDevice(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("handler returned wrong status code: got %v want %v: %s",
 			rr.Code, http.StatusOK, rr.Body.String())
+	}
+
+	select {
+	case msg := <-ch:
+		assert.Nil(t, msg)
+	case <-time.After(time.Second):
+		t.Fatal("expected broadcaster notify on patch device")
 	}
 
 	// Verify updated device state
@@ -857,6 +1192,95 @@ func TestHandlePatchDeviceDimModeActive(t *testing.T) {
 	require.NotNil(t, updatedDevice.DimModeOverride)
 	require.NotNil(t, updatedDevice.DimModeOverrideUntil)
 	assert.True(t, *updatedDevice.DimModeOverride)
+}
+
+// TestPatchDevice_Mute verifies the expected behavior under test.
+func TestPatchDevice_Mute(t *testing.T) {
+	s := newTestServerAPI(t)
+	apiKey := "test_api_key"
+	deviceID := "testdevice"
+
+	muted := true
+	nightModeMute := true
+	update := DeviceUpdate{
+		Muted:         &muted,
+		NightModeMute: &nightModeMute,
+	}
+	body, _ := json.Marshal(update)
+	req := newAPIRequest("PATCH", fmt.Sprintf("/v0/devices/%s", deviceID), apiKey, body)
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	var payload DevicePayload
+	require.NoError(t, json.NewDecoder(rr.Body).Decode(&payload))
+	assert.True(t, payload.Muted)
+	assert.True(t, payload.IsMuted)
+	assert.True(t, payload.NightMode.Mute)
+
+	updatedDevice, err := gorm.G[data.Device](s.DB).Where("id = ?", deviceID).First(context.Background())
+	require.NoError(t, err)
+	assert.True(t, updatedDevice.Muted)
+	assert.True(t, updatedDevice.NightModeMute)
+}
+
+// TestPatchDevice_VolumeAndModes verifies the expected behavior under test.
+func TestPatchDevice_VolumeAndModes(t *testing.T) {
+	s := newTestServerAPI(t)
+	apiKey := "test_api_key"
+	deviceID := "testdevice"
+
+	vol := 75
+	nmVol := 40
+	dmMute := true
+	dmVol := 25
+
+	update := DeviceUpdate{
+		Volume:          &vol,
+		NightModeVolume: &nmVol,
+		DimModeMute:     &dmMute,
+		DimModeVolume:   &dmVol,
+	}
+	body, _ := json.Marshal(update)
+	req := newAPIRequest("PATCH", fmt.Sprintf("/v0/devices/%s", deviceID), apiKey, body)
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	var payload DevicePayload
+	require.NoError(t, json.NewDecoder(rr.Body).Decode(&payload))
+	assert.Equal(t, 75, payload.Volume)
+	require.NotNil(t, payload.NightMode.Volume)
+	assert.Equal(t, 40, *payload.NightMode.Volume)
+	assert.True(t, payload.DimMode.Mute)
+	require.NotNil(t, payload.DimMode.Volume)
+	assert.Equal(t, 25, *payload.DimMode.Volume)
+
+	updatedDevice, err := gorm.G[data.Device](s.DB).Where("id = ?", deviceID).First(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 75, updatedDevice.Volume)
+	require.NotNil(t, updatedDevice.NightModeVolume)
+	assert.Equal(t, 40, *updatedDevice.NightModeVolume)
+	assert.True(t, updatedDevice.DimModeMute)
+	require.NotNil(t, updatedDevice.DimModeVolume)
+	assert.Equal(t, 25, *updatedDevice.DimModeVolume)
+
+	// Test validation bounds: NightModeVolume < 0 or > 100
+	invalidLow := -5
+	body, _ = json.Marshal(DeviceUpdate{NightModeVolume: &invalidLow})
+	req = newAPIRequest("PATCH", fmt.Sprintf("/v0/devices/%s", deviceID), apiKey, body)
+	rr = httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+
+	invalidHigh := 105
+	body, _ = json.Marshal(DeviceUpdate{DimModeVolume: &invalidHigh})
+	req = newAPIRequest("PATCH", fmt.Sprintf("/v0/devices/%s", deviceID), apiKey, body)
+	rr = httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
 }
 
 func TestHandlePatchInstallation(t *testing.T) {
@@ -1248,6 +1672,7 @@ func TestHandleUpdateFirmwareSettingsAPI(t *testing.T) {
 		ImageURL:           new("http://example.com/test.png"),
 		ColorOrder:         new("gbr"),
 		TouchBeep:          new(true),
+		Clock8MHz:          new(true),
 	}
 	body, _ := json.Marshal(payload)
 
@@ -1281,7 +1706,7 @@ func TestHandleUpdateFirmwareSettingsAPI(t *testing.T) {
 			t.Fatalf("failed to unmarshal payload from broadcaster: %v", err)
 		}
 
-		assert.Len(t, receivedPayload, 6)
+		assert.Len(t, receivedPayload, 7)
 		if val, ok := receivedPayload["skip_display_version"].(bool); !ok || !val {
 			t.Errorf("expected skip_display_version to be true, got %v", receivedPayload["skip_display_version"])
 		}
@@ -1296,6 +1721,7 @@ func TestHandleUpdateFirmwareSettingsAPI(t *testing.T) {
 		}
 		assert.Equal(t, "gbr", receivedPayload["color_order"])
 		assert.Equal(t, true, receivedPayload["touch_beep"])
+		assert.Equal(t, true, receivedPayload["clock_8mhz"])
 	case <-time.After(1 * time.Second):
 		t.Fatal("timed out waiting for broadcaster notification")
 	}
@@ -1716,4 +2142,45 @@ func TestRemoveAppRendersRejectsUnsafeIname(t *testing.T) {
 	assert.FileExists(t, other, "glob metacharacter in iname must not match other installations")
 
 	assert.FileExists(t, victim, "unrelated file must survive both attempts")
+}
+
+func TestHandlePatchDeviceSchedule(t *testing.T) {
+	s := newTestServerAPI(t)
+	apiKey, deviceID := "test_api_key", "testdevice"
+	patch := func(update DeviceUpdate) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(update)
+		rr := httptest.NewRecorder()
+		s.ServeHTTP(rr, newAPIRequest("PATCH", fmt.Sprintf("/v0/devices/%s", deviceID), apiKey, body))
+		return rr
+	}
+
+	device, err := gorm.G[data.Device](s.DB).Where("id = ?", deviceID).First(context.Background())
+	require.NoError(t, err)
+	device.DimModeEnabled = true
+	require.NoError(t, s.DB.Save(device).Error)
+
+	// Sunrise and sunset need the device's location.
+	sunset := &ModeSchedulePayload{Start: &ScheduleTriggerPayload{Kind: data.TriggerSunset, Offset: 30}}
+	assert.Equal(t, http.StatusBadRequest, patch(DeviceUpdate{DimModeSchedule: sunset}).Code)
+
+	device.Location = data.DeviceLocation{Lat: 42.36, Lng: -71.06, Timezone: "America/New_York"}
+	require.NoError(t, s.DB.Save(device).Error)
+
+	rr := patch(DeviceUpdate{DimModeSchedule: sunset})
+	require.Equal(t, http.StatusOK, rr.Code)
+	var payload DevicePayload
+	require.NoError(t, json.NewDecoder(rr.Body).Decode(&payload))
+	assert.Equal(t, sunset.Start, payload.DimMode.Schedule.Start)
+	assert.NotNil(t, payload.DimMode.NextChangeAt)
+
+	// A plain start time replaces the sunset start.
+	start := "19:00"
+	require.Equal(t, http.StatusOK, patch(DeviceUpdate{DimModeStartTime: &start}).Code)
+	device, err = gorm.G[data.Device](s.DB).Where("id = ?", deviceID).First(context.Background())
+	require.NoError(t, err)
+	assert.Nil(t, device.DimSchedule.Start)
+	assert.Equal(t, "19:00", *device.DimTime)
+
+	invalid := &ModeSchedulePayload{End: &ScheduleTriggerPayload{Kind: data.TriggerNightEnd}}
+	assert.Equal(t, http.StatusBadRequest, patch(DeviceUpdate{NightModeSchedule: invalid}).Code)
 }
